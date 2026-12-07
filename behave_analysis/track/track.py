@@ -111,6 +111,7 @@ class Track(DLC):
                 logger.info("Kalman disabled: using cleaned tracking trajectories directly.")
 
             # Metric computation
+            self.save_tracking_qc_stages(session)
             self.compute_metrics(session)
             self.save_tracking_data(session)
             # self.plot_tracking()
@@ -500,6 +501,69 @@ class Track(DLC):
 
         logger.info("Tracking data saved to {}".format(savePath))
 
+    def save_tracking_qc_stages(self, session):
+        """
+        Save registered raw, cleaned, and Kalman-smoothed bodypart positions
+        for later visual QC.
+
+        All three arrays are in the SAME registered coordinate system.
+        """
+
+        save_path = os.path.join(
+            session["base_path"],
+            session["processed_path"],
+            "tracking_qc_stages.npz",
+        )
+
+        bodyparts = self.tracking_data_body_parts["bodyparts"]
+
+        # ------------------------------------------------------------
+        # 1. Raw DLC positions AFTER fisheye correction + registration
+        # shape: frames x bodyparts x 2
+        # ------------------------------------------------------------
+        raw_registered = self.registered_tracking_data_array.copy()
+
+        # ------------------------------------------------------------
+        # 2. Cleaned positions BEFORE Kalman
+        # shape: frames x bodyparts x 2
+        # ------------------------------------------------------------
+        cleaned = self.corrected_tracking_data_array.copy()
+
+        # ------------------------------------------------------------
+        # 3. Kalman-smoothed positions
+        # shape: frames x bodyparts x 2
+        # ------------------------------------------------------------
+        if self.settings.use_kalman:
+            kalman = np.stack(
+                [
+                    np.column_stack(
+                        (
+                            self.lds_tracking_data[bp]["x"],
+                            self.lds_tracking_data[bp]["y"],
+                        )
+                    )
+                    for bp in bodyparts
+                ],
+                axis=1,
+            )
+        else:
+            kalman = np.full_like(cleaned, np.nan)
+
+        # Original DLC likelihood is useful for all three stages
+        likelihood = self.tracking_data_array[:, :, 2].copy()
+
+        np.savez_compressed(
+            save_path,
+            raw_registered=raw_registered,
+            cleaned=cleaned,
+            kalman=kalman,
+            likelihood=likelihood,
+            bodyparts=np.asarray(bodyparts),
+            fps=float(session["video"]["fps"]),
+        )
+
+        logger.info(f"Saved QC tracking stages to {save_path}")
+        
     # -----METRIC PLOTTING FUNCS--------------------------------------------------------------
 
     def plot_tracking(self):
@@ -596,3 +660,4 @@ def interpolate_with_nans(x_new: np.ndarray, x_old: np.ndarray, y_old: np.ndarra
     if np.count_nonzero(finite) < 2:
         return np.full(x_new.shape, np.nan, dtype=float)
     return np.interp(x_new, x_old[finite], y_old[finite], left=np.nan, right=np.nan)
+

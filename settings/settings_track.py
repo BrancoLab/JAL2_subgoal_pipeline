@@ -12,7 +12,7 @@ settings_track = Settings_track(
     jump_reject_expand_frames=1,  # also reject this many neighboring frames around each large jump
     use_kalman=True,  # set False to skip kalman and use cleaned trajectories directly
     display_tracking_output=False,  # show a plot of tracking data from DLC
-    inverse_fisheye_correction_file=".\\sample_data\\inverse_fisheye_maps.npy",  # remove setting if n/a
+    inverse_fisheye_correction_file="sample_data/inverse_fisheye_maps.npy",  # relative to the repository root
     tracking_file_location=None,
     # Is will use the output of DLC nothing that has been processed
     save_labeled_video=False,  # if you want to save the video with the DLC dots plotted on it

@@ -54,8 +54,11 @@ dlc_experiments_objects = [JAL4_shelt_17aug, JAL4_flip1_21Aug, JAL4_flip3_28aug,
                             JAL7_flip3_15mar, JAL7_flip4_19mar, JAL7_flip5_22mar, JAL7_flip7_4apr, JAL7_tiny_30apr,
                             JAL8_tiny_3may]
 
-cluster_experiments_objects = [JAL4_flip3_28aug, JAL4_flip4_3Sept, JAL4_flip5_11Sept, JAL4_flip6_19Sept,
-                       JAL5_flip1_8Sept, JAL5_flip3_21Sept, JAL5_mush_3oct] #full_experiments_objects
+cluster_experiments_objects = [JAL4_flip3_28aug, JAL4_flip4_3Sept, JAL4_flip6_19Sept,
+                       JAL5_flip1_8Sept,  JAL5_mush_3oct,
+                       JAL6_flip6_28mar,
+                        JAL7_flip4_19mar, JAL7_flip5_22mar, JAL7_tiny_30apr,
+                        JAL8_tiny_3may] #full_experiments_objects
 
 # experiments_objects = [JAL005_5thSept,
 # JAL6_flip4_21mar, JAL6_flip3_18mar,
