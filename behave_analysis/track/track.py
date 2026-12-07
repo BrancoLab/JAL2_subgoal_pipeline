@@ -502,13 +502,14 @@ class Track(DLC):
         logger.info("Tracking data saved to {}".format(savePath))
 
     def save_tracking_qc_stages(self, session):
-        """
-        Save registered raw, cleaned, and Kalman-smoothed bodypart positions
-        for later visual QC.
+        """Save raw DLC, cleaned, and Kalman tracking specifically for QC with Movement/napari.
 
-        All three arrays are in the SAME registered coordinate system.
+        IMPORTANT
+        ---------
+        All saved XY coordinates are expressed in ORIGINAL VIDEO
+        coordinates so they can be overlaid directly onto the original AVI.
+        This function does NOT modify the normal processed tracking data.
         """
-
         save_path = os.path.join(
             session["base_path"],
             session["processed_path"],
@@ -517,53 +518,241 @@ class Track(DLC):
 
         bodyparts = self.tracking_data_body_parts["bodyparts"]
 
-        # ------------------------------------------------------------
-        # 1. Raw DLC positions AFTER fisheye correction + registration
-        # shape: frames x bodyparts x 2
-        # ------------------------------------------------------------
-        raw_registered = self.registered_tracking_data_array.copy()
+        # ============================================================
+        # RAW DLC: Already in original camera coordinates.
 
-        # ------------------------------------------------------------
-        # 2. Cleaned positions BEFORE Kalman
-        # shape: frames x bodyparts x 2
-        # ------------------------------------------------------------
-        cleaned = self.corrected_tracking_data_array.copy()
+        raw_video_xy = (
+            self.tracking_data_array[:, :, :2]
+            .astype(float)
+            .copy()
+        )
 
-        # ------------------------------------------------------------
-        # 3. Kalman-smoothed positions
-        # shape: frames x bodyparts x 2
-        # ------------------------------------------------------------
+        # ============================================================
+        # CLEANED
+        # corrected_tracking_data_array is currently in registered
+        # arena coordinates.
+        # Convert a COPY back to original video coordinates.
+
+        cleaned_registered = (
+            self.corrected_tracking_data_array
+            .astype(float)
+            .copy()
+        )
+
+        cleaned_video_xy = (
+            self.tracking_to_original_video_coordinates(
+                cleaned_registered,
+                session,
+            )
+        )
+
+        # ============================================================
+        # CLEANED + KALMAN: First reconstruct frames x bodyparts x xy from the dictionary.
+
         if self.settings.use_kalman:
-            kalman = np.stack(
+            kalman_registered = np.stack(
                 [
                     np.column_stack(
-                        (
-                            self.lds_tracking_data[bp]["x"],
-                            self.lds_tracking_data[bp]["y"],
-                        )
+                        [
+                            self.lds_tracking_data[bodypart]["x"],
+                            self.lds_tracking_data[bodypart]["y"],
+                        ]
                     )
-                    for bp in bodyparts
+                    for bodypart in bodyparts
                 ],
                 axis=1,
             )
-        else:
-            kalman = np.full_like(cleaned, np.nan)
 
-        # Original DLC likelihood is useful for all three stages
-        likelihood = self.tracking_data_array[:, :, 2].copy()
+            kalman_video_xy = (
+                self.tracking_to_original_video_coordinates(
+                    kalman_registered,
+                    session,
+                )
+            )
+
+        else:
+            kalman_video_xy = np.full_like(
+                cleaned_video_xy,
+                np.nan,
+            )
+
+        # ============================================================
+        # DLC likelihood
+
+        likelihood = (
+            self.tracking_data_array[:, :, 2]
+            .astype(float)
+            .copy()
+        )
+
+        # ============================================================
+        # SAVE
 
         np.savez_compressed(
             save_path,
-            raw_registered=raw_registered,
-            cleaned=cleaned,
-            kalman=kalman,
+            raw=raw_video_xy,
+            cleaned=cleaned_video_xy,
+            kalman=kalman_video_xy,
             likelihood=likelihood,
             bodyparts=np.asarray(bodyparts),
             fps=float(session["video"]["fps"]),
+            coordinate_system="original_video",
+        )
+        logger.info(
+            f"Saved Movement QC stages in original video "
+            f"coordinates to {save_path}"
         )
 
-        logger.info(f"Saved QC tracking stages to {save_path}")
-        
+    def tracking_to_original_video_coordinates(self, tracking_xy, session):
+        """
+        Convert tracking coordinates from the pipeline's registered coordinate
+        system back into the coordinate system of the ORIGINAL camera video.
+
+        Parameters
+        ----------
+        tracking_xy : np.ndarray
+            Array with shape:
+                frames x bodyparts x 2
+            Coordinates must currently be in registered arena coordinates.
+        session : dict
+            Session information.
+
+        RETURNS:
+        video_xy : np.ndarray
+            Same shape as tracking_xy, but expressed in original video pixels.
+
+        Notes
+        -----
+        This is ONLY for visual QC / overlay on the original video.
+        It does not modify the coordinates used for downstream analysis.
+        """
+
+        tracking_xy = np.asarray(tracking_xy, dtype=float)
+        video_xy = np.full_like(tracking_xy, np.nan, dtype=float)
+
+        # ------------------------------------------------------------
+        # Keep track of which points actually exist
+        # ------------------------------------------------------------
+
+        valid = np.isfinite(tracking_xy).all(axis=2)
+        if not np.any(valid):
+            return video_xy
+
+        # Flatten valid points because OpenCV transforms operate on point lists
+        points = tracking_xy[valid].astype(np.float32)
+        # OpenCV expects:
+        #     N x 1 x 2
+        points = points[:, np.newaxis, :]
+
+        # ============================================================
+        # STEP 1
+        # Undo arena registration
+        # registered arena coords -> fisheye-corrected camera coords
+        # ============================================================
+
+        registration_type = session["video"]["registration_type"]
+        if "affine" in registration_type:
+            inverse_transform = cv2.invertAffineTransform(
+                self.registration_transform
+            )
+            corrected_points = cv2.transform(
+                points,
+                inverse_transform,
+            )
+        elif "homography" in registration_type:
+            inverse_transform = np.linalg.inv(
+                self.registration_transform
+            )
+            corrected_points = cv2.perspectiveTransform(
+                points,
+                inverse_transform.astype(np.float32),
+            )
+        else:
+            raise ValueError(
+                f"Unknown registration type: {registration_type}"
+            )
+        corrected_points = corrected_points[:, 0, :]
+
+        # ============================================================
+        # STEP 2
+        # Undo fisheye correction
+        # corrected camera coords -> original camera coords
+        # ============================================================
+
+        fisheye_file = session["video"].get(
+            "fisheye_correction_file",
+            None,
+        )
+        if fisheye_file:
+            fisheye_file = resolve_repo_path(fisheye_file)
+            # This is fisheye_maps.npy, NOT inverse_fisheye_maps.npy.
+            # fisheye_maps[y, x, :2] gives the corresponding coordinate
+            # in the original/padded camera image.
+            fisheye_map = np.load(fisheye_file)
+            x_offset = session["video"]["x_offset"]
+            y_offset = session["video"]["y_offset"]
+
+            # The fisheye maps operate in the padded image coordinate system.
+            corrected_padded = corrected_points.copy()
+            corrected_padded[:, 0] += x_offset
+            corrected_padded[:, 1] += y_offset
+
+            # The current registration/fisheye pipeline ultimately works on
+            # pixel locations, so use nearest-pixel lookup here.
+            x_idx = np.rint(corrected_padded[:, 0]).astype(int)
+            y_idx = np.rint(corrected_padded[:, 1]).astype(int)
+            inside_map = (
+                (x_idx >= 0)
+                & (x_idx < fisheye_map.shape[1])
+                & (y_idx >= 0)
+                & (y_idx < fisheye_map.shape[0])
+            )
+            original_points = np.full(
+                corrected_points.shape,
+                np.nan,
+                dtype=float,
+            )
+            # corrected -> original padded image coordinates
+            original_points[inside_map] = (
+                fisheye_map[
+                    y_idx[inside_map],
+                    x_idx[inside_map],
+                    :2,
+                ]
+            )
+            # padded-image coordinates -> actual video coordinates
+            original_points[inside_map, 0] -= x_offset
+            original_points[inside_map, 1] -= y_offset
+        else:
+            # No fisheye correction was used.
+            original_points = corrected_points
+
+        # ============================================================
+        # STEP 3
+        # Reject anything that does not map onto the actual video
+        # ============================================================
+
+        width = session["video"]["width"]
+        height = session["video"]["height"]
+
+        inside_video = (
+            np.isfinite(original_points).all(axis=1)
+            & (original_points[:, 0] >= 0)
+            & (original_points[:, 0] < width)
+            & (original_points[:, 1] >= 0)
+            & (original_points[:, 1] < height)
+        )
+
+        original_points[~inside_video] = np.nan
+
+        # ============================================================
+        # Put points back into frames x bodyparts x 2
+        # ============================================================
+
+        video_xy[valid] = original_points
+
+        return video_xy
+    
     # -----METRIC PLOTTING FUNCS--------------------------------------------------------------
 
     def plot_tracking(self):
